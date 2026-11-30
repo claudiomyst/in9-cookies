@@ -3,7 +3,7 @@
  * Plugin Name: In9 Cookies & LGPD Privacy Manager
  * Plugin URI: https://in9midia.com
  * Description: Gerenciador de Consentimento e Privacidade (CMP) com bloqueio real de scripts, suporte a Google Consent Mode v2 e conformidade com a LGPD e ANPD.
- * Version: 1.0.0
+ * Version: 1.0.2
  * Author: IN9 Mídia
  * Author URI: https://in9midia.com
  * Text Domain: in9-cookies
@@ -19,7 +19,7 @@ if (!defined('ABSPATH')) {
 }
 
 // Plugin Constants
-define('IN9_COOKIES_VERSION', '1.0.0');
+define('IN9_COOKIES_VERSION', '1.0.2');
 define('IN9_COOKIES_FILE', __FILE__);
 define('IN9_COOKIES_PATH', plugin_dir_path(__FILE__));
 define('IN9_COOKIES_URL', plugin_dir_url(__FILE__));

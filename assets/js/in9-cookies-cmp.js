@@ -43,6 +43,42 @@
         },
         remove: function (name) {
             document.cookie = encodeURIComponent(name) + '=; path=/; max-age=0; SameSite=Lax';
+        },
+        eraseCookiesByPrefix: function (prefixes) {
+            var cookies = document.cookie.split(';');
+            var hostname = window.location.hostname;
+            var hostParts = hostname.split('.');
+
+            for (var i = 0; i < cookies.length; i++) {
+                var cookieItem = cookies[i].trim();
+                var eqPos = cookieItem.indexOf('=');
+                var name = eqPos > -1 ? cookieItem.substring(0, eqPos) : cookieItem;
+
+                for (var j = 0; j < prefixes.length; j++) {
+                    var prefix = prefixes[j];
+                    if (name.indexOf(prefix) === 0) {
+                        // Expire for current path, root path, hostname and root domain
+                        document.cookie = name + '=; Max-Age=-99999999; path=/; SameSite=Lax';
+                        document.cookie = name + '=; Max-Age=-99999999; path=/; domain=' + hostname + '; SameSite=Lax';
+
+                        for (var p = 0; p < hostParts.length - 1; p++) {
+                            var domainCandidate = hostParts.slice(p).join('.');
+                            document.cookie = name + '=; Max-Age=-99999999; path=/; domain=.' + domainCandidate + '; SameSite=Lax';
+                        }
+                    }
+                }
+            }
+        },
+        eraseCategoryCookies: function (category) {
+            var prefixMap = {
+                analytics: ['_ga', '_gid', '_gat', '_gcl', '__utma', '__utmb', '__utmc', '__utmz', '_hj', '_cl', 'mp_'],
+                marketing: ['_fbp', '_fbc', 'fr', 'tr', '_ttp', '_pin', 'muc_ads', 'personalization_id', 'IDE', 'test_cookie'],
+                preferences: ['in9_theme', 'lang', 'i18next']
+            };
+
+            if (prefixMap[category]) {
+                this.eraseCookiesByPrefix(prefixMap[category]);
+            }
         }
     };
 
@@ -145,10 +181,18 @@
             if (!category) return;
 
             // Find all plain text scripts tagged with this category
-            var scripts = document.querySelectorAll('script[type="text/plain"][data-in9-category="' + category + '"]');
+            var scripts = Array.prototype.slice.call(
+                document.querySelectorAll('script[type="text/plain"][data-in9-category="' + category + '"]')
+            );
 
-            scripts.forEach(function (script) {
+            function executeNext(index) {
+                if (index >= scripts.length) {
+                    return;
+                }
+
+                var script = scripts[index];
                 if (script.getAttribute('data-in9-executed') === 'true') {
+                    executeNext(index + 1);
                     return;
                 }
 
@@ -156,11 +200,9 @@
                 newScript.type = 'text/javascript';
 
                 // Copy attributes
-                var src = script.getAttribute('data-in9-src');
+                var src = script.getAttribute('data-in9-src') || script.src;
                 if (src) {
                     newScript.src = src;
-                } else if (script.src) {
-                    newScript.src = script.src;
                 }
 
                 if (script.id) newScript.id = script.id;
@@ -176,13 +218,29 @@
                 newScript.setAttribute('data-in9-loaded-by', 'in9-cookies');
                 script.setAttribute('data-in9-executed', 'true');
 
+                // If this is an external script without async, wait for it before executing dependent inline scripts
+                if (newScript.src && !newScript.async) {
+                    newScript.onload = function () {
+                        executeNext(index + 1);
+                    };
+                    newScript.onerror = function () {
+                        executeNext(index + 1);
+                    };
+                } else {
+                    setTimeout(function () {
+                        executeNext(index + 1);
+                    }, 0);
+                }
+
                 // Append new script to DOM
                 if (script.parentNode) {
                     script.parentNode.insertBefore(newScript, script.nextSibling);
                 } else {
                     document.head.appendChild(newScript);
                 }
-            });
+            }
+
+            executeNext(0);
         },
         applyConsents: function (categories) {
             if (!categories) return;
@@ -397,6 +455,17 @@
             var savedConsent = ConsentStorage.load();
 
             if (savedConsent) {
+                // Erase any lingering cookies for categories not consented to
+                if (!savedConsent.categories.analytics) {
+                    CookieUtil.eraseCategoryCookies('analytics');
+                }
+                if (!savedConsent.categories.marketing) {
+                    CookieUtil.eraseCategoryCookies('marketing');
+                }
+                if (!savedConsent.categories.preferences) {
+                    CookieUtil.eraseCategoryCookies('preferences');
+                }
+
                 // Apply stored preferences immediately
                 ScriptManager.applyConsents(savedConsent.categories);
                 ConsentMode.update(savedConsent.categories);
@@ -425,13 +494,25 @@
         },
 
         rejectNonEssential: function () {
+            var previousConsent = ConsentStorage.load();
+            var hadNonEssential = previousConsent && (
+                previousConsent.categories.analytics ||
+                previousConsent.categories.marketing ||
+                previousConsent.categories.preferences
+            );
+
+            // Clean cookies for rejected categories
+            CookieUtil.eraseCategoryCookies('analytics');
+            CookieUtil.eraseCategoryCookies('marketing');
+            CookieUtil.eraseCategoryCookies('preferences');
+
             var consent = ConsentStorage.save({
                 preferences: false,
                 analytics: false,
                 marketing: false
             });
 
-            // Do not execute optional scripts
+            // Update Consent Mode
             ConsentMode.update(consent.categories);
 
             UI.hideBanner();
@@ -439,9 +520,18 @@
             UI.showToast(config.i18n.nonEssentialRejected);
 
             this.dispatchConsentEvent(consent);
+
+            // If user had previously authorized scripts that are now running in memory,
+            // reload after brief notice so active trackers terminate completely
+            if (hadNonEssential) {
+                setTimeout(function () {
+                    window.location.reload();
+                }, 800);
+            }
         },
 
         saveCustomPreferences: function () {
+            var previousConsent = ConsentStorage.load();
             var prefToggle = document.getElementById('in9-cat-preferences');
             var analToggle = document.getElementById('in9-cat-analytics');
             var markToggle = document.getElementById('in9-cat-marketing');
@@ -451,6 +541,23 @@
                 analytics: analToggle ? analToggle.checked : false,
                 marketing: markToggle ? markToggle.checked : false
             };
+
+            // Check if any previously allowed category was revoked
+            var revoked = false;
+            if (previousConsent && previousConsent.categories) {
+                if (previousConsent.categories.analytics && !choices.analytics) {
+                    CookieUtil.eraseCategoryCookies('analytics');
+                    revoked = true;
+                }
+                if (previousConsent.categories.marketing && !choices.marketing) {
+                    CookieUtil.eraseCategoryCookies('marketing');
+                    revoked = true;
+                }
+                if (previousConsent.categories.preferences && !choices.preferences) {
+                    CookieUtil.eraseCategoryCookies('preferences');
+                    revoked = true;
+                }
+            }
 
             var consent = ConsentStorage.save(choices);
 
@@ -462,6 +569,12 @@
             UI.showToast(config.i18n.preferencesSaved);
 
             this.dispatchConsentEvent(consent);
+
+            if (revoked) {
+                setTimeout(function () {
+                    window.location.reload();
+                }, 800);
+            }
         },
 
         dispatchConsentEvent: function (consent) {

@@ -44,7 +44,10 @@ final class In9_Cookies_Blocker {
         add_action('wp_head', [$this, 'render_head_tracking_scripts'], 2);
         add_action('wp_footer', [$this, 'render_footer_custom_scripts'], 99);
 
-        // 3. Shortcode for custom scripts conditional blocking
+        // 3. Filter third-party scripts registered via wp_enqueue_script
+        add_filter('script_loader_tag', [$this, 'filter_enqueued_scripts'], 10, 3);
+
+        // 4. Shortcode for custom scripts conditional blocking
         add_shortcode('in9_cookie_script', [$this, 'shortcode_cookie_script']);
     }
 
@@ -55,7 +58,7 @@ final class In9_Cookies_Blocker {
     public function render_consent_mode_v2_snippet(): void {
         ?>
         <!-- IN9 Cookies — Google Consent Mode v2 Initial State (Prior Consent Default) -->
-        <script id="in9-consent-mode-init">
+        <script id="in9-consent-mode-init" data-cfasync="false" data-pagespeed-no-defer>
             window.dataLayer = window.dataLayer || [];
             function gtag(){dataLayer.push(arguments);}
             gtag('consent', 'default', {
@@ -140,12 +143,64 @@ final class In9_Cookies_Blocker {
                 // Strip existing <script> tags to wrap cleanly in our controlled container
                 $cleaned = preg_replace('/<\/?script[^>]*>/i', '', $raw_code);
                 if (!empty($cleaned)) {
+                    // Prevent closing tag escape and immediate execution
+                    $safe_js = str_ireplace('</script', '<\/script', $cleaned);
                     echo "<script type=\"text/plain\" data-in9-category=\"" . esc_attr($cat) . "\">\n";
-                    echo $cleaned . "\n"; // Cleaned code for admin-provided scripts
+                    echo $safe_js . "\n";
                     echo "</script>\n";
                 }
             }
         }
+    }
+
+    /**
+     * Intercepts enqueued scripts from themes and plugins, altering them to text/plain.
+     *
+     * @param string $tag Script HTML markup.
+     * @param string $handle Script handle.
+     * @param string $src Script source URL.
+     * @return string
+     */
+    public function filter_enqueued_scripts(string $tag, string $handle, string $src): string {
+        if (is_admin()) {
+            return $tag;
+        }
+
+        // Never filter CMP core assets
+        if (str_starts_with($handle, 'in9-cookies')) {
+            return $tag;
+        }
+
+        // Avoid double filtering
+        if (stripos($tag, 'data-in9-category') !== false || stripos($tag, 'type="text/plain"') !== false) {
+            return $tag;
+        }
+
+        $blocked_patterns = [
+            'analytics' => [
+                'google-analytics', 'googletagmanager', 'gtag', 'ga4',
+                'hotjar', 'clarity.ms', 'matomo', 'plausible', 'amplitude'
+            ],
+            'marketing' => [
+                'connect.facebook.net', 'fbevents', 'meta-pixel', 'facebook-jssdk',
+                'adsense', 'doubleclick.net', 'tiktok.com', 'linkedin.com/insight',
+                'static.ads-twitter.com', 'criteo.com', 'bat.bing.com'
+            ],
+        ];
+
+        foreach ($blocked_patterns as $category => $patterns) {
+            foreach ($patterns as $pattern) {
+                if (stripos($handle, $pattern) !== false || stripos($src, $pattern) !== false) {
+                    // Add text/plain and in9 data attributes, preserve async/defer/id
+                    $tag = preg_replace('/^<script\s+/i', '<script type="text/plain" data-in9-category="' . esc_attr($category) . '" data-in9-src="' . esc_url($src) . '" ', $tag);
+                    // Remove src so browser engine doesn't eagerly fetch or execute
+                    $tag = preg_replace('/\ssrc=[\'"][^\'"]*[\'"]/i', '', (string) $tag);
+                    return $tag;
+                }
+            }
+        }
+
+        return $tag;
     }
 
     /**
@@ -157,6 +212,11 @@ final class In9_Cookies_Blocker {
      * @return string
      */
     public function shortcode_cookie_script($atts, ?string $content = null): string {
+        // Only users with unfiltered_html capability can embed executable scripts via shortcode
+        if (!current_user_can('unfiltered_html')) {
+            return '';
+        }
+
         $atts = shortcode_atts([
             'category' => 'analytics',
             'src'      => '',
@@ -166,14 +226,16 @@ final class In9_Cookies_Blocker {
             ? $atts['category']
             : 'analytics';
 
+        $safe_content = str_ireplace('</script', '<\/script', (string) ($content ?? ''));
+
         if ($category === 'essential') {
             if (!empty($atts['src'])) {
                 return '<script src="' . esc_url($atts['src']) . '"></script>';
             }
-            return '<script>' . ($content ?? '') . '</script>';
+            return '<script>' . $safe_content . '</script>';
         }
 
         $src_attr = !empty($atts['src']) ? ' data-in9-src="' . esc_url($atts['src']) . '"' : '';
-        return '<script type="text/plain" data-in9-category="' . esc_attr($category) . '"' . $src_attr . '>' . ($content ?? '') . '</script>';
+        return '<script type="text/plain" data-in9-category="' . esc_attr($category) . '"' . $src_attr . '>' . $safe_content . '</script>';
     }
 }
